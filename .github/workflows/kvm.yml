@@ -166,7 +166,8 @@ jobs:
           HOST_NET=$(readlink /proc/self/ns/net)
           export HOST_UID HOST_NET
           started=$SECONDS
-          timeout --kill-after=5s 180s /usr/bin/rootlesskit --net=none --pidns --reaper=true ./init direct | tee serial.log
+          timeout --kill-after=5s 180s /usr/bin/rootlesskit --pidns --reaper=true \
+            /usr/bin/unshare --net ./init direct | tee serial.log
           grep -Fx 'PRIVATE_NET_OK' serial.log
           grep -Fx 'TAP_OK' serial.log
           mv serial.log ../serial.log
