@@ -1,22 +1,27 @@
-name: Nested KVM
+name: Firecracker KVM
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      nested:
+        description: Run inside QEMU instead of a rootless namespace
+        type: boolean
+        default: false
+      runner:
+        type: choice
+        options: [ubuntu-24.04, ubuntu-24.04-arm]
+        default: ubuntu-24.04
 
 permissions:
   contents: read
 
 jobs:
   probe:
-    name: QEMU and Firecracker on ${{ matrix.runner }}
-    runs-on: ${{ matrix.runner }}
+    name: Firecracker ${{ inputs.nested && 'in QEMU' || 'rootless' }} on ${{ inputs.runner || 'ubuntu-24.04' }}
+    runs-on: ${{ inputs.runner || 'ubuntu-24.04' }}
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
 
     steps:
       - name: Inspect runner and require KVM
@@ -25,16 +30,31 @@ jobs:
           uname -a
           lscpu
           free -h
+          id
+          test "$(id -u)" -ne 0
+          if [[ "${{ inputs.nested }}" != true ]]; then
+            stat /dev/net/tun
+            test -c /dev/net/tun
+            test -r /dev/net/tun
+            test -w /dev/net/tun
+            echo "TUN accessible without permission changes" >> "$GITHUB_STEP_SUMMARY"
+          fi
           if [[ ! -c /dev/kvm ]]; then
             echo "::error::Runner has no /dev/kvm"
             exit 1
           fi
           stat /dev/kvm
           if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            echo "KVM required a runner-local ACL before launch" >> "$GITHUB_STEP_SUMMARY"
             sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          else
+            echo "KVM accessible without permission changes" >> "$GITHUB_STEP_SUMMARY"
           fi
           test -r /dev/kvm
           test -w /dev/kvm
+          if [[ "${{ inputs.nested }}" != true ]]; then
+            exit 0
+          fi
           case "$(uname -m)" in
             x86_64)
               if grep -qw vmx /proc/cpuinfo; then
@@ -55,10 +75,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install native QEMU and guest tools
+      - name: Install guest tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends "$QEMU_PACKAGE" busybox-static cpio socat iproute2 zstd linux-image-generic
+          sudo apt-get install -y --no-install-recommends busybox-static cpio socat iproute2
+          if [[ "${{ inputs.nested }}" == true ]]; then
+            sudo apt-get install -y --no-install-recommends "$QEMU_PACKAGE" zstd linux-image-generic
+          else
+            sudo apt-get install -y --no-install-recommends rootlesskit uidmap
+          fi
 
       - name: Prepare guests
         run: |
@@ -99,6 +124,11 @@ jobs:
           curl -fsSL --retry 3 -H "If-Match: \"$etag\"" "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.12/$arch/vmlinux-6.1.128" -o root/vmlinux
           sha256sum root/vmlinux
 
+      - name: Prepare QEMU kernel and modules
+        if: inputs.nested
+        run: |
+          set -euo pipefail
+          arch=$(uname -m)
           kernel=$(find /boot -maxdepth 1 -type f -name 'vmlinuz-*-generic' | sort -V | tail -1)
           test -n "$kernel"
           version=${kernel#/boot/vmlinuz-}
@@ -125,9 +155,25 @@ jobs:
             esac > "root/modules/$name.ko"
             echo "/modules/$name.ko" >> root/module-list
           done < paths
-          pack > outer.cpio.gz
+          (cd root && find . -print0 | cpio --null -o -H newc --owner=0:0) | gzip -1 > outer.cpio.gz
+
+      - name: Run Firecracker without QEMU or host network privileges
+        if: ${{ !inputs.nested }}
+        working-directory: root
+        run: |
+          set -euo pipefail
+          HOST_UID=$(id -u)
+          HOST_NET=$(readlink /proc/self/ns/net)
+          export HOST_UID HOST_NET
+          started=$SECONDS
+          timeout --kill-after=5s 180s /usr/bin/rootlesskit --net=none --pidns --reaper=true ./init direct | tee serial.log
+          grep -Fx 'PRIVATE_NET_OK' serial.log
+          grep -Fx 'TAP_OK' serial.log
+          mv serial.log ../serial.log
+          echo "Direct snapshot, eight restores and teardown: $((SECONDS-started)) s" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Boot QEMU with KVM and require eight live restores
+        if: inputs.nested
         run: |
           set -euo pipefail
           case "$(uname -m)" in
@@ -140,11 +186,16 @@ jobs:
             -nodefaults -no-reboot -nic none -display none -serial stdio \
             -kernel outer-linux -initrd outer.cpio.gz \
             -append "console=$console quiet panic=1 rdinit=/init" | tee serial.log
+          grep -F 'OUTER_KVM_OK' serial.log
+          echo "QEMU boot, snapshot, eight restores and teardown: $((SECONDS-started)) s" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify template and all eight independent identities
+        run: |
+          set -euo pipefail
           tr -d '\r' < serial.log > events
-          grep -Fx 'OUTER_KVM_OK' events
           grep -Fx 'TEMPLATE_SAVED' events
           grep -Fx 'RESTORED_ALL' events
           grep -E '^CLONE_OK [1-8]$' events | sort > actual
           printf 'CLONE_OK %s\n' {1..8} > expected
           diff -u expected actual
-          echo "QEMU boot, snapshot, eight restores and teardown: $((SECONDS-started)) s" >> "$GITHUB_STEP_SUMMARY"
+          echo "All eight clones answered with their own identities" >> "$GITHUB_STEP_SUMMARY"

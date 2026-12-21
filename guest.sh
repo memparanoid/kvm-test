@@ -33,17 +33,21 @@ probe() {
 }
 
 start() {
-    ip link set lo up
-    ip tuntap add dev tap0 mode tap
-    ip addr add 192.168.44.1/30 dev tap0
-    ip link set tap0 up
+    ./bin/ip link set lo up
+    ./bin/ip tuntap add dev tap0 mode tap
+    ./bin/ip addr add 192.168.44.1/30 dev tap0
+    ./bin/ip link set tap0 up
+    if [ "$1" = template ]; then
+        ./bin/ip -details link show tap0
+        echo TAP_OK
+    fi
 
-    socket="/run/fc-$1.sock"
-    firecracker --api-sock "$socket" > "/run/fc-$1.log" 2>&1 &
+    socket="$PWD/run/fc-$1.sock"
+    ./bin/firecracker --api-sock "$socket" > "run/fc-$1.log" 2>&1 &
     pid=$!
     until [ -S "$socket" ]; do
         if ! kill -0 "$pid"; then
-            /bin/busybox cat "/run/fc-$1.log"
+            /bin/busybox cat "run/fc-$1.log"
             exit 1
         fi
         /bin/busybox sleep 0.02
@@ -60,7 +64,7 @@ stop() {
 template() {
     start template
     request PUT machine-config '{"vcpu_count":1,"mem_size_mib":256}'
-    request PUT boot-source '{"kernel_image_path":"/vmlinux","initrd_path":"/micro.cpio.gz","boot_args":"console=ttyS0 reboot=k panic=1 pci=off rdinit=/init"}'
+    request PUT boot-source '{"kernel_image_path":"vmlinux","initrd_path":"micro.cpio.gz","boot_args":"console=ttyS0 reboot=k panic=1 pci=off rdinit=/init"}'
     request PUT network-interfaces/eth0 '{"iface_id":"eth0","host_dev_name":"tap0","guest_mac":"06:00:ac:10:00:02"}'
     request PUT actions '{"action_type":"InstanceStart"}'
 
@@ -72,17 +76,17 @@ template() {
         /bin/busybox sleep 0.1
     done
     request PATCH vm '{"state":"Paused"}'
-    request PUT snapshot/create '{"snapshot_type":"Full","snapshot_path":"/run/state","mem_file_path":"/run/memory"}'
+    request PUT snapshot/create '{"snapshot_type":"Full","snapshot_path":"run/state","mem_file_path":"run/memory"}'
     stop
     echo TEMPLATE_SAVED
 }
 
 clone() {
     start "$1"
-    request PUT snapshot/load '{"snapshot_path":"/run/state","mem_backend":{"backend_type":"File","backend_path":"/run/memory"},"resume_vm":true}'
+    request PUT snapshot/load '{"snapshot_path":"run/state","mem_backend":{"backend_type":"File","backend_path":"run/memory"},"resume_vm":true}'
     [ "$(probe "set/$1")" = "$1" ]
-    /bin/busybox touch "/run/ready-$1"
-    until [ -e /run/check ]; do
+    /bin/busybox touch "run/ready-$1"
+    until [ -e run/check ]; do
         /bin/busybox sleep 0.05
     done
     [ "$(probe health)" = "$1" ]
@@ -96,59 +100,77 @@ case "${1:-boot}" in
     clone) clone "$2"; exit ;;
 esac
 
-/bin/busybox mount -t devtmpfs devtmpfs /dev
-exec </dev/console >/dev/console 2>&1
-/bin/busybox mount -t proc proc /proc
-/bin/busybox mount -t sysfs sysfs /sys
-
-if [ -e /inner ]; then
-    ip link set lo up
-    ip addr add 192.168.44.2/30 dev eth0
-    ip link set eth0 up
-    printf template > /identity
-    exec socat TCP4-LISTEN:8000,reuseaddr,fork 'EXEC:/init reply'
-fi
-
 failure() {
     echo PROBE_FAILED
-    for log in /run/fc-*.log; do
+    for log in run/fc-*.log; do
         if [ -f "$log" ]; then
             /bin/busybox tail -20 "$log"
         fi
     done
-    /bin/busybox poweroff -f
+    if [ "$$" -eq 1 ] && [ "${mode}" = boot ]; then
+        /bin/busybox poweroff -f
+    fi
 }
 
+mode=${1:-boot}
+if [ "$mode" = direct ]; then
+    /bin/busybox cat /proc/self/uid_map
+    read -r inside outside count < /proc/self/uid_map
+    [ "$inside" -eq 0 ]
+    [ "$outside" -eq "$HOST_UID" ]
+    [ "$outside" -gt 0 ]
+    [ "$count" -gt 0 ]
+    current_net=$(/bin/busybox readlink /proc/self/ns/net)
+    [ "$current_net" != "$HOST_NET" ]
+    echo PRIVATE_NET_OK
+else
+    /bin/busybox mount -t devtmpfs devtmpfs /dev
+    exec </dev/console >/dev/console 2>&1
+    /bin/busybox mount -t proc proc /proc
+    /bin/busybox mount -t sysfs sysfs /sys
+
+    if [ -e /inner ]; then
+        /bin/ip link set lo up
+        /bin/ip addr add 192.168.44.2/30 dev eth0
+        /bin/ip link set eth0 up
+        printf template > /identity
+        exec socat TCP4-LISTEN:8000,reuseaddr,fork 'EXEC:/init reply'
+    fi
+
+    echo OUTER_KVM_OK
+    while read -r module; do
+        /bin/busybox insmod "$module"
+    done < /module-list
+fi
+
 trap failure EXIT
-echo OUTER_KVM_OK
-while read -r module; do
-    /bin/busybox insmod "$module"
-done < /module-list
-[ -c /dev/kvm ] || { echo NO_NESTED_KVM; exit 1; }
+[ -c /dev/kvm ] || { echo NO_KVM; exit 1; }
 [ -c /dev/net/tun ] || { echo NO_TUN; exit 1; }
 /bin/busybox free -m
 
-unshare --net /init template
+./bin/unshare --net ./init template
 pids=
 for i in 1 2 3 4 5 6 7 8; do
-    unshare --net /init clone "$i" &
+    ./bin/unshare --net ./init clone "$i" &
     pids="$pids $!"
 done
 
 round=0
 while [ "$round" -lt 600 ]; do
-    set -- /run/ready-*
+    set -- run/ready-*
     [ "$#" -eq 8 ] && break
     /bin/busybox sleep 0.05
     round=$((round+1))
 done
 [ "$#" -eq 8 ] || { echo RESTORE_TIMEOUT; exit 1; }
 /bin/busybox free -m
-/bin/busybox touch /run/check
+/bin/busybox touch run/check
 for pid in $pids; do
     wait "$pid"
 done
 
 echo RESTORED_ALL
 trap - EXIT
-/bin/busybox poweroff -f
+if [ "$mode" = boot ]; then
+    /bin/busybox poweroff -f
+fi
