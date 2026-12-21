@@ -99,7 +99,7 @@ jobs:
           curl -fsSL --retry 3 -H "If-Match: \"$etag\"" "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.12/$arch/vmlinux-6.1.128" -o root/vmlinux
           sha256sum root/vmlinux
 
-          kernel=$(find /boot -name 'vmlinuz-*-generic' | sort -V | tail -1)
+          kernel=$(find /boot -maxdepth 1 -type f -name 'vmlinuz-*-generic' | sort -V | tail -1)
           test -n "$kernel"
           version=${kernel#/boot/vmlinuz-}
           echo "QEMU guest kernel: $version"
