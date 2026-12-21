@@ -1,0 +1,150 @@
+name: Nested KVM
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: QEMU and Firecracker on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+
+    steps:
+      - name: Inspect runner and require KVM
+        run: |
+          set -euo pipefail
+          uname -a
+          lscpu
+          free -h
+          if [[ ! -c /dev/kvm ]]; then
+            echo "::error::Runner has no /dev/kvm"
+            exit 1
+          fi
+          stat /dev/kvm
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          fi
+          test -r /dev/kvm
+          test -w /dev/kvm
+          case "$(uname -m)" in
+            x86_64)
+              if grep -qw vmx /proc/cpuinfo; then
+                echo 'KVM_MODULE=kvm_intel' >> "$GITHUB_ENV"
+              elif grep -qw svm /proc/cpuinfo; then
+                echo 'KVM_MODULE=kvm_amd' >> "$GITHUB_ENV"
+              else
+                echo "::error::Runner exposes neither VMX nor SVM"
+                exit 1
+              fi
+              echo 'QEMU_PACKAGE=qemu-system-x86' >> "$GITHUB_ENV"
+              ;;
+            aarch64) echo 'QEMU_PACKAGE=qemu-system-arm' >> "$GITHUB_ENV" ;;
+            *) exit 1 ;;
+          esac
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Install native QEMU and guest tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "$QEMU_PACKAGE" busybox-static cpio socat iproute2 zstd linux-image-generic
+
+      - name: Prepare guests
+        run: |
+          set -euo pipefail
+          arch=$(uname -m)
+          case "$arch" in
+            x86_64)
+              digest=392b5f7e4bf12871d1e8377a60ed3b384a46bc2f7d3771caf202aa7a63e32676
+              etag=54533fe7e95e7b31c04d7b16002d5a21-5
+              ;;
+            aarch64)
+              digest=55f3e76c6a16128e91aea1d2ed3d436f5d4e2e9547bfdd226ce570a89cd48921
+              etag=2a13db1e225a8e97b88ea0cb43e6eecc-2
+              ;;
+          esac
+          archive="firecracker-v1.12.0-$arch.tgz"
+          curl -fsSL --retry 3 "https://github.com/firecracker-microvm/firecracker/releases/download/v1.12.0/$archive" -o "$archive"
+          echo "$digest  $archive" | sha256sum -c -
+          tar -xzf "$archive" "release-v1.12.0-$arch/firecracker-v1.12.0-$arch"
+
+          mkdir -p root/{bin,dev,proc,sys,tmp,run,etc}
+          install -m 755 guest.sh root/init
+          install -m 755 /usr/bin/busybox root/bin/busybox
+          ln -s busybox root/bin/sh
+          cp /etc/protocols /etc/services root/etc/
+          for tool in /usr/bin/socat /usr/sbin/ip /usr/bin/curl /usr/bin/unshare; do
+            install -m 755 "$tool" root/bin/
+            ldd "$tool" | awk '/=> \// {print $3} $1 ~ /^\// {print $1}' | xargs -r cp -L --parents -t root/
+          done
+          pack() {
+            (cd root && find . -print0 | cpio --null -o -H newc --owner=0:0) | gzip -1
+          }
+          touch root/inner
+          pack > micro.cpio.gz
+          unlink root/inner
+          mv micro.cpio.gz root/
+          install -m 755 "release-v1.12.0-$arch/firecracker-v1.12.0-$arch" root/bin/firecracker
+          curl -fsSL --retry 3 -H "If-Match: \"$etag\"" "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.12/$arch/vmlinux-6.1.128" -o root/vmlinux
+          sha256sum root/vmlinux
+
+          kernel=$(find /boot -name 'vmlinuz-*-generic' | sort -V | tail -1)
+          test -n "$kernel"
+          version=${kernel#/boot/vmlinuz-}
+          echo "QEMU guest kernel: $version"
+          sudo install -m 644 "$kernel" outer-linux
+          if [[ "$arch" == aarch64 && "$(file -b outer-linux)" == gzip* ]]; then
+            gzip -dc outer-linux > Image
+            mv Image outer-linux
+          fi
+          for module in tun ${KVM_MODULE:-}; do
+            modprobe --show-depends --set-version "$version" "$module"
+          done > modules
+          awk '$1 == "insmod" && !seen[$2]++ {print $2}' modules > paths
+          mkdir root/modules
+          touch root/module-list
+          while read -r path; do
+            name=$(basename "$path" | cut -d. -f1)
+            case "$path" in
+              *.zst) zstd -dc "$path" ;;
+              *.xz) xz -dc "$path" ;;
+              *.gz) gzip -dc "$path" ;;
+              *.ko) cat "$path" ;;
+              *) exit 1 ;;
+            esac > "root/modules/$name.ko"
+            echo "/modules/$name.ko" >> root/module-list
+          done < paths
+          pack > outer.cpio.gz
+
+      - name: Boot QEMU with KVM and require eight live restores
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64) machine=q35; console=ttyS0 ;;
+            aarch64) machine=virt,virtualization=on,gic-version=3; console=ttyAMA0 ;;
+          esac
+          started=$SECONDS
+          timeout --kill-after=5s 180s "qemu-system-$(uname -m)" \
+            -machine "$machine" -accel kvm -cpu host -smp 1 -m 3072 \
+            -nodefaults -no-reboot -nic none -display none -serial stdio \
+            -kernel outer-linux -initrd outer.cpio.gz \
+            -append "console=$console quiet panic=1 rdinit=/init" | tee serial.log
+          tr -d '\r' < serial.log > events
+          grep -Fx 'OUTER_KVM_OK' events
+          grep -Fx 'TEMPLATE_SAVED' events
+          grep -Fx 'RESTORED_ALL' events
+          grep -E '^CLONE_OK [1-8]$' events | sort > actual
+          printf 'CLONE_OK %s\n' {1..8} > expected
+          diff -u expected actual
+          echo "QEMU boot, snapshot, eight restores and teardown: $((SECONDS-started)) s" >> "$GITHUB_STEP_SUMMARY"
