@@ -152,15 +152,19 @@ jobs:
       - name: Check KVM access after package installation
         run: |
           set -euo pipefail
-          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
-            echo "KVM required a runner-local ACL before launch" | tee -a "$GITHUB_STEP_SUMMARY"
-            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
-          else
-            echo "KVM accessible without permission changes" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ "${{ inputs.nested }}" == true ]]; then
+            if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+              sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+            fi
+            exit 0
           fi
+          test "$(stat -c %G /dev/kvm)" = kvm
+          sudo usermod -aG kvm "$(id -un)"
+          sudo -u "$(id -un)" -- id
+          sudo -u "$(id -un)" -- test -r /dev/kvm
+          sudo -u "$(id -un)" -- test -w /dev/kvm
+          echo "KVM via the runner's kvm group" >> "$GITHUB_STEP_SUMMARY"
           getfacl -p /dev/kvm
-          test -r /dev/kvm
-          test -w /dev/kvm
 
       - name: Run Firecracker without QEMU or host network privileges
         if: ${{ !inputs.nested }}
@@ -172,7 +176,8 @@ jobs:
           export HOST_UID HOST_NET
           started=$SECONDS
           trap 'getfacl -p /dev/kvm' EXIT
-          timeout --kill-after=5s 180s /usr/bin/rootlesskit --pidns --reaper=true \
+          sudo --preserve-env=HOST_UID,HOST_NET -u "$(id -un)" -- \
+            timeout --kill-after=5s 180s /usr/bin/rootlesskit --pidns --reaper=true \
             /usr/bin/unshare --net ./init direct | tee serial.log
           grep -Fx 'PRIVATE_NET_OK' serial.log
           grep -Fx 'TAP_OK' serial.log
