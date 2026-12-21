@@ -43,6 +43,16 @@ start() {
     fi
 
     socket="$PWD/run/fc-$1.sock"
+    if [ -n "${HOST_UID:-}" ]; then
+        /bin/busybox stat -c "KVM_DEVICE $1 inode=%i mode=%a uid=%u gid=%g" /dev/kvm
+        if ! /bin/busybox true 3<>/dev/kvm; then
+            echo "KVM_ACCESS $1 refused"
+            /bin/busybox id
+            exit 1
+        fi
+        echo "KVM_ACCESS $1 opened"
+    fi
+
     ./bin/firecracker --api-sock "$socket" > "run/fc-$1.log" 2>&1 &
     pid=$!
     until [ -S "$socket" ]; do
@@ -151,12 +161,13 @@ trap failure EXIT
 ./bin/unshare --net ./init template
 pids=
 for i in 1 2 3 4 5 6 7 8; do
-    ./bin/unshare --net ./init clone "$i" &
+    (./bin/unshare --net ./init clone "$i" || { /bin/busybox touch run/failed; exit 1; }) &
     pids="$pids $!"
 done
 
 round=0
 while [ "$round" -lt 600 ]; do
+    [ ! -e run/failed ] || exit 1
     set -- run/ready-*
     [ "$#" -eq 8 ] && break
     /bin/busybox sleep 0.05

@@ -44,14 +44,6 @@ jobs:
             exit 1
           fi
           stat /dev/kvm
-          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
-            echo "KVM required a runner-local ACL before launch" >> "$GITHUB_STEP_SUMMARY"
-            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
-          else
-            echo "KVM accessible without permission changes" >> "$GITHUB_STEP_SUMMARY"
-          fi
-          test -r /dev/kvm
-          test -w /dev/kvm
           if [[ "${{ inputs.nested }}" != true ]]; then
             exit 0
           fi
@@ -78,7 +70,7 @@ jobs:
       - name: Install guest tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends busybox-static cpio socat iproute2
+          sudo apt-get install -y --no-install-recommends busybox-static cpio socat iproute2 acl
           if [[ "${{ inputs.nested }}" == true ]]; then
             sudo apt-get install -y --no-install-recommends "$QEMU_PACKAGE" zstd linux-image-generic
           else
@@ -157,6 +149,19 @@ jobs:
           done < paths
           (cd root && find . -print0 | cpio --null -o -H newc --owner=0:0) | gzip -1 > outer.cpio.gz
 
+      - name: Check KVM access after package installation
+        run: |
+          set -euo pipefail
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            echo "KVM required a runner-local ACL before launch" | tee -a "$GITHUB_STEP_SUMMARY"
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          else
+            echo "KVM accessible without permission changes" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          getfacl -p /dev/kvm
+          test -r /dev/kvm
+          test -w /dev/kvm
+
       - name: Run Firecracker without QEMU or host network privileges
         if: ${{ !inputs.nested }}
         working-directory: root
@@ -166,6 +171,7 @@ jobs:
           HOST_NET=$(readlink /proc/self/ns/net)
           export HOST_UID HOST_NET
           started=$SECONDS
+          trap 'getfacl -p /dev/kvm' EXIT
           timeout --kill-after=5s 180s /usr/bin/rootlesskit --pidns --reaper=true \
             /usr/bin/unshare --net ./init direct | tee serial.log
           grep -Fx 'PRIVATE_NET_OK' serial.log
